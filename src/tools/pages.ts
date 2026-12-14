@@ -4,6 +4,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runJXA, OsascriptError, isCreatorStudio, creatorStudioSaveAs, creatorStudioPagesExportPDF, saveTimeout, clickMenuItem, resolveAppName, pagesInsertTableViaUI, isDraftFile, selectForMenu, closeDocument } from "../jxa.js";
 import { ANNOTATIONS } from "../annotations.js";
 
+// Number formats a Pages table cell accepts by script, spelled as the AppleScript constants
+// (they are inserted into the script as-is). Checkbox can't be set by script.
+export const PAGES_CELL_FORMATS = ["automatic", "number", "currency", "percent", "fraction", "scientific", "text", "date and time", "duration"] as const;
+
 function toolResult(text: string, isError = false) {
   return { content: [{ type: "text" as const, text }], isError };
 }
@@ -758,7 +762,7 @@ export function registerPagesTools(server: McpServer): void {
 
   server.tool(
     "pages_write_table_cells",
-    "Write values into table cells in a Pages document (1-based row/column). Strings starting with '=' become formulas (e.g. '=SUM(D2:D5)'); formulas read back with the app's localized function names. Strings that would lose digits as numbers (e.g. '0049') are stored as text; booleans are written as =TRUE()/=FALSE() so they read back as true/false. Existing formulas in other cells recalculate automatically. By default the table grows to fit out-of-range writes.",
+    "Write values into table cells in a Pages document (1-based row/column). Strings starting with '=' become formulas (e.g. '=SUM(D2:D5)'); formulas read back with the app's localized function names and use the system locale's separators (with a decimal comma, write '=ROUND(D5*0,21;2)'). Strings that would lose digits as numbers (e.g. '0049') are stored as text; booleans are written as =TRUE()/=FALSE() so they read back as true/false. A cell keeps its number format (currency, percent, ...) when a number or formula is written into it; pass format to change it. Existing formulas in other cells recalculate automatically. By default the table grows to fit out-of-range writes.",
     {
       documentName: z.string().describe("Name of the open document"),
       tableIndex: z.number().int().min(1).optional().describe("Table index, 1-based (default: 1)"),
@@ -766,6 +770,7 @@ export function registerPagesTools(server: McpServer): void {
         row: z.number().int().min(1).describe("Row number (1-based, header row is 1)"),
         column: z.number().int().min(1).describe("Column number (1-based)"),
         value: z.union([z.string(), z.number(), z.boolean(), z.null()]).describe("Cell value; string starting with '=' sets a formula; null clears the cell"),
+        format: z.enum(PAGES_CELL_FORMATS).optional().describe("Number format to set on the cell after writing (default: keep the cell's current format). Currency uses the system locale's currency."),
       })).min(1).describe("Cells to write"),
       autoGrow: z.boolean().optional().describe("Grow the table if a write is beyond current bounds (default: true)"),
     },
@@ -782,12 +787,19 @@ export function registerPagesTools(server: McpServer): void {
         body += 'if row count < ' + maxRow + ' then set row count to ' + maxRow + '\\n';
         body += 'if column count < ' + maxCol + ' then set column count to ' + maxCol + '\\n';
       }
-      for (const c of params.cells) {
+      params.cells.forEach((c, i) => {
         const cellAS = 'cell ' + c.column + ' of row ' + c.row;
         // Keep strings like "0049" or "1.50" as text instead of numbers. Booleans would be stored
         // as 1/0 (Pages can't set the checkbox format by script), but TRUE()/FALSE() keep the type.
         const v = c.value;
         const lossy = typeof v === "string" && v.trim() !== "" && v[0] !== "=" && !isNaN(Number(v)) && String(Number(v)) !== v;
+        // Writing a number (or a formula, which this tool first resets to automatic) drops a
+        // currency format: Pages 15 sets the cell back to automatic. Remember the format and put
+        // it back afterwards. Text and automatic are left alone: a formula must not stay text.
+        const numeric = typeof v === "number" || (typeof v === "string" && v.trim() !== "" && (v[0] === "=" || (!lossy && !isNaN(Number(v)))));
+        const fmtVar = 'keptFormat' + i;
+        const keep = !c.format && numeric;
+        if (keep) body += 'set ' + fmtVar + ' to missing value\\ntry\\nset ' + fmtVar + ' to format of ' + cellAS + '\\nend try\\n';
         // A cell holding a boolean coerces whatever is written next (7 or "0049" -> true) and
         // refuses the text format; emptying it first resets the type, the format stays
         if (v !== null) body += 'set value of ' + cellAS + ' to ""\\n';
@@ -796,7 +808,12 @@ export function registerPagesTools(server: McpServer): void {
         if (typeof v === "boolean" || (typeof v === "string" && v[0] === "=")) body += 'try\\nset format of ' + cellAS + ' to automatic\\nend try\\n';
         const asV = typeof v === "boolean" ? asQuote(v ? "=TRUE()" : "=FALSE()") : asValue(v);
         body += 'set value of ' + cellAS + ' to ' + asV + '\\n';
-      }
+        if (c.format) {
+          body += 'set format of ' + cellAS + ' to ' + c.format + '\\n';
+        } else if (keep) {
+          body += 'try\\nif ' + fmtVar + ' is not missing value and ' + fmtVar + ' is not automatic and ' + fmtVar + ' is not text and format of ' + cellAS + ' is not ' + fmtVar + ' then set format of ' + cellAS + ' to ' + fmtVar + '\\nend try\\n';
+        }
+      });
       const src = 'tell application "Pages"\\n' +
         'tell ' + tableRef() + '\\n' +
         body +

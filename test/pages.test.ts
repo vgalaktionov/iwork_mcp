@@ -1,6 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { unlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createTestServer, type TestContext } from "./helpers/server.js";
 import { isAppAvailable } from "./helpers/app-check.js";
 
@@ -322,6 +323,50 @@ describe("Pages Integration", async () => {
     const { json: table } = await call(ctx, "pages_read_table", { documentName: tableDocName });
     assert.equal(table.values[1][2], 6, "=B2*2 should evaluate to 6");
     assert.ok(typeof table.formulas[1][2] === "string", "formula text should be readable");
+  });
+
+  it("sets a cell format and keeps it when numbers and formulas are written later", async (t) => {
+    if (!tableDocName) return t.skip("no table document");
+    // pages_read_table doesn't report formats, so ask Pages directly. Auto-save can rename the
+    // document to "X.pages", so try both names.
+    const formatOfB2 = () => {
+      const script = `on run argv
+        tell application "Pages"
+          repeat with nm in {item 1 of argv, (item 1 of argv) & ".pages"}
+            try
+              return (format of cell 2 of row 2 of table 1 of document (contents of nm)) as text
+            end try
+          end repeat
+        end tell
+        error "document not found"
+      end run`;
+      return execFileSync("/usr/bin/osascript", ["-e", script, tableDocName], { encoding: "utf8" }).trim();
+    };
+
+    const set = await call(ctx, "pages_write_table_cells", {
+      documentName: tableDocName,
+      autoGrow: false,
+      cells: [{ row: 2, column: 2, value: 5, format: "currency" }],
+    });
+    assert.ok(!set.isError, set.text);
+    assert.equal(formatOfB2(), "currency", "format should be set");
+
+    // Pages resets a currency cell to automatic when a number is written into it
+    await call(ctx, "pages_write_table_cells", {
+      documentName: tableDocName,
+      autoGrow: false,
+      cells: [{ row: 2, column: 2, value: 7 }],
+    });
+    assert.equal(formatOfB2(), "currency", "a number write should keep the currency format");
+
+    await call(ctx, "pages_write_table_cells", {
+      documentName: tableDocName,
+      autoGrow: false,
+      cells: [{ row: 2, column: 2, value: "=3+4" }],
+    });
+    assert.equal(formatOfB2(), "currency", "a formula write should keep the currency format");
+    const { json: table } = await call(ctx, "pages_read_table", { documentName: tableDocName });
+    assert.equal(table.values[1][1], 7);
   });
 
   it("resizes the table and returns errors for bad input", async (t) => {
