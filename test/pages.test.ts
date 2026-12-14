@@ -24,17 +24,28 @@ describe("Pages Integration", async () => {
   let docName: string;
   const suffix = Date.now();
   const tmpFiles: string[] = [];
+  const preexisting = new Set<string>();
+  let snapshotTaken = false;
 
   before(async () => {
     ctx = await createTestServer();
+    // Remember what the user already has open, so cleanup never closes it
+    try {
+      const { json: docs, isError } = await call(ctx, "pages_list_documents");
+      if (isError || !Array.isArray(docs)) throw new Error("could not list open documents");
+      for (const doc of docs as Array<{ name: string }>) preexisting.add(doc.name);
+      snapshotTaken = true;
+    } catch {}
   });
 
   after(async () => {
     if (ctx) {
-      // Close ALL open Pages documents (catches leaked test docs)
+      // Close Pages documents the tests left open, never ones that were open before the run
       try {
+        if (!snapshotTaken) throw new Error("no snapshot of open documents; closing nothing");
         const { json: docs } = await call(ctx, "pages_list_documents");
         for (const doc of docs as Array<{ name: string }>) {
+          if (preexisting.has(doc.name)) continue;
           try { await call(ctx, "pages_close_document", { documentName: doc.name, saving: "no" }); } catch {}
         }
       } catch {}

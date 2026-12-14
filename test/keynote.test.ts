@@ -24,9 +24,18 @@ describe("Keynote Integration", async () => {
   let docName: string;
   const suffix = Date.now();
   const tmpFiles: string[] = [];
+  const preexisting = new Set<string>();
+  let snapshotTaken = false;
 
   before(async () => {
     ctx = await createTestServer();
+    // Remember what the user already has open, so cleanup never closes it
+    try {
+      const { json: docs, isError } = await call(ctx, "keynote_list_presentations");
+      if (isError || !Array.isArray(docs)) throw new Error("could not list open documents");
+      for (const doc of docs as Array<{ name: string }>) preexisting.add(doc.name);
+      snapshotTaken = true;
+    } catch {}
   });
 
   // Layout and theme names are localized (e.g. "Leer" instead of "Blank" in German)
@@ -41,10 +50,12 @@ describe("Keynote Integration", async () => {
 
   after(async () => {
     if (ctx) {
-      // Close ALL open Keynote presentations (catches leaked test docs)
+      // Close Keynote presentations the tests left open, never ones that were open before the run
       try {
+        if (!snapshotTaken) throw new Error("no snapshot of open documents; closing nothing");
         const { json: docs } = await call(ctx, "keynote_list_presentations");
         for (const doc of docs as Array<{ name: string }>) {
+          if (preexisting.has(doc.name)) continue;
           try { await call(ctx, "keynote_close_presentation", { documentName: doc.name, saving: "no" }); } catch {}
         }
       } catch {}
